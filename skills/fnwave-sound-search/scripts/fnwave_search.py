@@ -1,19 +1,11 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""FnWave Skills CLI — concurrent Ordinary + multi-Smart Search with 5+10=15 fusion.
-
-Zero external dependencies (Python 3.9+ standard library only).
-Discovers a running local FnWave sidecar via its user-private ``agent-bridge.json``
-(or explicit ``--url`` / ``--token`` / ``FNWAVE_API_URL`` / ``FNWAVE_API_TOKEN``),
-executes Ordinary Search + multiple Smart Searches concurrently, polls Smart
-Search refinement until ``refining == false``, and fuses Top 5 Ordinary + Top 10
-Smart candidates into a compact 15-item shortlist for an external AI Agent
-(Codex, Claude Code, Gemini CLI, Antigravity) to evaluate.
-"""
+"""Local FnWave sound search. Use one concise -q first, add -s only as needed."""
 from __future__ import annotations
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor, as_completed
+import http.client
 import json
 import math
 import os
@@ -70,6 +62,25 @@ def default_discovery_path() -> Path:
     return root / "fnwave" / "agent-bridge.json"
 
 
+def loopback_url(value: str) -> str:
+    """Accept only a local origin. Never pass a bearer to a proxy or redirect."""
+    try:
+        parts = urllib.parse.urlsplit(value)
+        host = {"127.0.0.1": "127.0.0.1", "localhost": "127.0.0.1", "::1": "[::1]"}[parts.hostname]
+        if (parts.scheme in ("http", "https") and parts.port and not parts.username
+                and "@" not in parts.netloc and not parts.query and not parts.fragment
+                and parts.path in ("", "/")):
+            return f"{parts.scheme}://{host}:{parts.port}"
+    except (KeyError, ValueError):
+        pass
+    raise FnWaveBridgeError("invalid_origin", "Expected a loopback origin with an explicit port.")
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+
 def _http_json(
     url: str,
     *,
@@ -77,8 +88,11 @@ def _http_json(
     method: str = "GET",
     body: dict[str, Any] | None = None,
     timeout: float = DEFAULT_REQUEST_TIMEOUT,
+    revision: str = "",
 ) -> tuple[int, dict[str, str], Any]:
     headers = {"Accept": "application/json"}
+    if revision:
+        headers["X-Host-Selection"] = revision
     if token:
         headers["Authorization"] = f"Bearer {token}"
     raw_body: bytes | None = None
@@ -87,14 +101,19 @@ def _http_json(
         headers["Content-Type"] = "application/json"
     req = urllib.request.Request(url, data=raw_body, headers=headers, method=method)
     # Bypass system HTTP proxies for local loopback requests.
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
     try:
         with opener.open(req, timeout=timeout) as resp:
             status = int(resp.status)
             resp_headers = {k.lower(): v for k, v in resp.headers.items()}
             text = resp.read().decode("utf-8", errors="replace")
             return status, resp_headers, json.loads(text) if text.strip() else {}
+    except ValueError as exc:
+        raise FnWaveBridgeError("invalid_response", "FnWave did not return JSON.") from exc
     except urllib.error.HTTPError as exc:
+        if 300 <= exc.code < 400:
+            exc.close()
+            raise FnWaveBridgeError("redirect_blocked", "FnWave redirects are disabled.") from exc
         resp_headers = {k.lower(): v for k, v in exc.headers.items()} if exc.headers else {}
         raw = exc.read().decode("utf-8", errors="replace") if exc.fp else ""
         try:
@@ -102,8 +121,8 @@ def _http_json(
         except ValueError:
             parsed = {"detail": raw}
         return int(exc.code), resp_headers, parsed
-    except (urllib.error.URLError, TimeoutError, OSError) as exc:
-        raise FnWaveBridgeError("connection_failed", f"Unable to reach FnWave at {url}: {exc}") from exc
+    except (urllib.error.URLError, TimeoutError, OSError, http.client.HTTPException) as exc:
+        raise FnWaveBridgeError("connection_failed", "No response from the local FnWave instance.") from exc
 
 
 def _probe_health(base_url: str, timeout: float = HEALTH_PROBE_TIMEOUT) -> dict[str, Any] | None:
@@ -130,6 +149,7 @@ def resolve_connection(
                 "missing_token",
                 "FNWAVE_API_URL / --url was provided without a token. Pass --token or set FNWAVE_API_TOKEN.",
             )
+        explicit_url = loopback_url(explicit_url)
         health = _probe_health(explicit_url)
         if health is None:
             raise FnWaveBridgeError(
@@ -151,7 +171,7 @@ def resolve_connection(
             "fnwave_not_running",
             (
                 f"No running FnWave Agent Bridge was found at {path}. "
-                "Start the FnWave development app first (or pass --url and --token)."
+                "Check that FnWave is running with Agent Bridge enabled. Release builds require opt-in and Pro."
             ),
             details={"discoveryPath": str(path)},
         )
@@ -164,7 +184,7 @@ def resolve_connection(
         ) from exc
 
     candidates: list[dict[str, Any]] = []
-    if isinstance(payload, dict):
+    if isinstance(payload, dict) and payload.get("schemaVersion", 1) == 1:
         active = payload.get("active")
         if isinstance(active, dict):
             candidates.append(active)
@@ -176,10 +196,17 @@ def resolve_connection(
 
     for entry in candidates:
         base_url = str(entry.get("baseUrl") or "").strip().rstrip("/")
+        if "scopes" in entry and "sound-search:read" not in (entry.get("scopes") or []):
+            continue
         if not base_url and entry.get("port"):
-            base_url = f"http://127.0.0.1:{int(entry['port'])}"
+            base_url = f"http://127.0.0.1:{entry['port']}"
         entry_token = str(entry.get("token") or "").strip()
         if not base_url or not entry_token:
+            continue
+        try:
+            base_url = loopback_url(base_url)
+            concurrency = int(entry.get("maxConcurrent") or DEFAULT_WORKERS)
+        except (ValueError, TypeError, FnWaveBridgeError):
             continue
         health = _probe_health(base_url)
         if health is not None:
@@ -189,7 +216,7 @@ def resolve_connection(
                 "mode": str(entry.get("mode") or "unknown"),
                 "appVersion": str(entry.get("appVersion") or ""),
                 "pid": entry.get("pid"),
-                "maxConcurrent": int(entry.get("maxConcurrent") or DEFAULT_WORKERS),
+                "maxConcurrent": concurrency,
                 "source": str(path),
                 "health": health,
             }
@@ -262,15 +289,18 @@ def _summarize_record(record: dict[str, Any]) -> dict[str, Any]:
     item: dict[str, Any] = {
         "id": int(record.get("id") or 0),
         "database_id": record.get("database_id"),
-        "name": _clean_text(record.get("name"), limit=180),
-        "path": _clean_text(record.get("path"), limit=320),
-        "folder": _clean_text(record.get("folder"), limit=180),
+        "name": str(record.get("name") or ""),
+        "path": str(record.get("path") or ""),
+        "folder": str(record.get("folder") or ""),
         "extension": _clean_text(record.get("extension"), limit=16),
-        "duration": _to_float(record.get("duration")),
+        "duration": record.get("duration"),
         "sample_rate": _to_float(record.get("sample_rate")),
         "channels": _to_float(record.get("channels")),
         "bit_depth": _to_float(record.get("bit_depth")),
     }
+    for field in ("personalized_rank", "personalized_score", "match_mode", "ucs_score"):
+        if record.get(field) is not None:
+            item[field] = record[field]
     if ucs:
         item["ucs"] = ucs
     if description:
@@ -322,6 +352,31 @@ def _build_search_params(
     return params
 
 
+def _numeric_match(record, filters):
+    """Recheck requested numeric constraints at full precision."""
+    for key, field in (("duration", "duration"), ("sampleRate", "sample_rate"),
+                       ("channels", "channels"), ("bitDepth", "bit_depth")):
+        rule = filters.get(key)
+        if not rule:
+            continue
+        raw = record.get(field)
+        values = rule.get("values") or []
+        if raw is None:
+            if "__empty__" in values:
+                continue
+            return False
+        n = float(raw)
+        if not math.isfinite(n):
+            return False
+        if values and not any(n == float(v) for v in values if v != "__empty__"):
+            return False
+        if rule.get("min") not in ("", None) and n < float(rule["min"]):
+            return False
+        if rule.get("max") not in ("", None) and n > float(rule["max"]):
+            return False
+    return True
+
+
 def run_single_search(
     conn: dict[str, Any],
     *,
@@ -332,101 +387,91 @@ def run_single_search(
     folder_prefix: str | None = None,
     filters_json: str | None = None,
     refinement_timeout: float = DEFAULT_REFINEMENT_TIMEOUT,
+    ordinary_percent: float | None = None,
 ) -> dict[str, Any]:
-    """Execute one Ordinary or Smart Search, polling refinementToken until complete."""
-    base_url = conn["baseUrl"].rstrip("/")
-    token = conn["token"]
-    deadline = time.monotonic() + max(5.0, float(refinement_timeout))
-    refinement_token: str | None = None
-    polls = 0
+    """Wait for a final ranking, using the same scope on every continuation."""
     started = time.monotonic()
-
+    deadline = started + refinement_timeout
+    mode = "smart" if smart else "ordinary"
+    refinement_token = cursor = None
+    records: list[dict] = []
+    polls = restarts = 0
+    seen_cursors: set[str] = set()
     while True:
-        polls += 1
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise FnWaveBridgeError("refinement_timeout", "No final ranking before the deadline.")
         params = _build_search_params(
-            query=query,
-            smart=smart,
-            page_size=page_size,
-            database_ids=database_ids,
-            folder_prefix=folder_prefix,
-            filters_json=filters_json,
-            refinement_token=refinement_token,
+            query=query, smart=smart, page_size=page_size, database_ids=database_ids,
+            folder_prefix=folder_prefix, filters_json=filters_json, refinement_token=refinement_token,
         )
-        url = f"{base_url}/sound-library/search?{urllib.parse.urlencode(params)}"
-        remaining = max(5.0, deadline - time.monotonic())
+        if ordinary_percent is not None:
+            # Freeze membership for percentages. Normal keyword searches need no snapshot.
+            params = [(k, "true" if k == "snapshot" else v) for k, v in params]
+        if cursor:
+            params.append(("cursor", cursor))
+        polls += 1
         status, headers, payload = _http_json(
-            url,
-            token=token,
-            timeout=min(DEFAULT_REQUEST_TIMEOUT, remaining + 5.0),
+            f"{conn['baseUrl']}/sound-library/search?{urllib.parse.urlencode(params)}",
+            token=conn["token"], timeout=min(DEFAULT_REQUEST_TIMEOUT, remaining),
         )
         if status == 429:
-            retry_after = float(headers.get("retry-after") or 1.5)
-            if time.monotonic() + retry_after >= deadline:
-                raise FnWaveBridgeError(
-                    "rate_limited",
-                    f"FnWave agent concurrency limit exceeded for query '{query}'.",
-                    status=429,
-                    details=payload,
-                )
-            time.sleep(min(retry_after, 3.0))
+            try:
+                delay = float(headers.get("retry-after", 1.5))
+            except ValueError:
+                delay = 1.5
+            if not math.isfinite(delay) or time.monotonic() + delay >= deadline:
+                raise FnWaveBridgeError("rate_limited", "FnWave is busy.", status=status)
+            time.sleep(max(delay, 0.1))
             continue
-        if status == 409 and refinement_token is not None:
-            # Snapshot expired mid-poll; restart cleanly once.
+        if status == 409 and refinement_token and not restarts:
+            restarts += 1
             refinement_token = None
             continue
         if status >= 400:
-            detail = payload.get("detail") if isinstance(payload, dict) else payload
-            raise FnWaveBridgeError(
-                "search_http_error",
-                f"FnWave search failed (HTTP {status}) for query '{query}': {detail}",
-                status=status,
-                details=detail,
-            )
-
-        refining = bool(payload.get("refining")) if isinstance(payload, dict) else False
-        if not smart or not refining:
-            elapsed_ms = round((time.monotonic() - started) * 1000.0, 1)
-            records = list(payload.get("records") or []) if isinstance(payload, dict) else []
-            return {
-                "query": query,
-                "mode": "smart" if smart else "ordinary",
-                "ok": True,
-                "records": records,
-                "total": int(payload.get("total") or len(records)) if isinstance(payload, dict) else len(records),
-                "smart": bool(payload.get("smart")) if isinstance(payload, dict) else smart,
-                "refining": refining,
-                "warning": str(payload.get("warning") or "") if isinstance(payload, dict) else "",
-                "expansion": payload.get("expansion") if isinstance(payload, dict) else None,
-                "workflow_pending": list(payload.get("workflow_pending") or []) if isinstance(payload, dict) else [],
-                "polls": polls,
-                "elapsed_ms": elapsed_ms,
-            }
-
-        if time.monotonic() >= deadline:
-            elapsed_ms = round((time.monotonic() - started) * 1000.0, 1)
-            records = list(payload.get("records") or []) if isinstance(payload, dict) else []
-            return {
-                "query": query,
-                "mode": "smart",
-                "ok": True,
-                "records": records,
-                "total": int(payload.get("total") or len(records)),
-                "smart": bool(payload.get("smart")),
-                "refining": True,
-                "warning": (
-                    str(payload.get("warning") or "")
-                    + " Timed out waiting for Smart Search refinement; provisional results returned."
-                ).strip(),
-                "expansion": payload.get("expansion"),
-                "workflow_pending": list(payload.get("workflow_pending") or []),
-                "polls": polls,
-                "elapsed_ms": elapsed_ms,
-            }
-
-        next_token = payload.get("refinement_token")
-        refinement_token = str(next_token) if next_token else refinement_token
-        if not refinement_token:
-            time.sleep(0.25)
+            raise FnWaveBridgeError("search_http_error", f"Search failed (HTTP {status}).", status=status)
+        if not isinstance(payload, dict) or not isinstance(payload.get("records"), list):
+            raise FnWaveBridgeError("invalid_response", "Missing search records.")
+        if payload.get("refining") is True:
+            refinement_token = payload.get("refinement_token")
+            if not refinement_token or polls > 2:
+                time.sleep(min(0.2, max(0, deadline - time.monotonic())))
+            continue
+        if payload.get("refining") is not False or payload.get("workflow_pending"):
+            raise FnWaveBridgeError("unconfirmed_search", "FnWave has not confirmed completion.")
+        if smart and payload.get("smart") is not True:
+            raise FnWaveBridgeError("smart_unavailable", payload.get("warning") or
+                                    "No completed Smart Search. Check model readiness and query length.")
+        page = payload["records"]
+        if any(not isinstance(row, dict) or type(row.get("id")) is not int for row in page):
+            raise FnWaveBridgeError("invalid_response", "Missing asset ID.")
+        records.extend(page)
+        total = int(payload.get("total", len(records)))
+        if ordinary_percent is not None and len(records) < math.ceil(total * ordinary_percent / 100):
+            cursor = payload.get("next_cursor")
+            if not cursor or cursor in seen_cursors or not page:
+                raise FnWaveBridgeError("incomplete_page", "Unable to fetch the requested percentage.")
+            seen_cursors.add(cursor)
+            refinement_token = None
+            continue
+        warning = payload.get("warning") or ""
+        if filters_json:
+            rules = json.loads(filters_json)
+            checked = [dict(row, _app_rank=rank) for rank, row in enumerate(records, 1)
+                       if _numeric_match(row, rules)]
+            if len(checked) < len(records):
+                warning = (warning + " Excluded results with missing or out-of-range numeric fields.").strip()
+            records = checked
+        coverage = payload.get("index_coverage") or {}
+        return {
+            "query": query, "mode": mode, "ok": True, "records": records, "total": total,
+            "smart": bool(payload.get("smart")), "refining": False,
+            "warning": warning,
+            "index_coverage": coverage, "search_revision": payload.get("search_revision"),
+            "semantic_hits": sum(row.get("semantic_score") is not None or row.get("clap_score") is not None
+                                 for row in records),
+            "polls": polls, "elapsed_ms": round((time.monotonic() - started) * 1000, 1),
+        }
 
 
 def fuse_ordinary_and_smart_candidates(
@@ -438,191 +483,85 @@ def fuse_ordinary_and_smart_candidates(
     smart_top: int = DEFAULT_SMART_TOP,
     backfill: bool = True,
 ) -> dict[str, Any]:
-    """Fuse top Ordinary Search and top multi-Smart Search records into a compact shortlist.
-
-    Default policy:
-    - Take Top 5 highest-scoring Ordinary Search records (or top P% when
-      ``ordinary_percent`` is explicitly requested).
-    - Pool all parallel Smart Search records by asset ID (keeping the highest
-      score and recording every matching query), sorted descending by score.
-    - Merge Ordinary + Smart: overlapping assets are tagged with both channels
-      ``["ordinary", "smart"]`` (a high-confidence dual hit). When
-      ``backfill=True`` (default), Smart Search continues down its ranked list
-      until ``ordinary_count + smart_top`` unique candidates (default 15) are
-      collected or Smart candidates are exhausted.
-    """
-    ordinary_pool: dict[int, dict[str, Any]] = {}
-    ordinary_total_seen = 0
-    for run in ordinary_runs:
-        if not run.get("ok"):
+    """Preserve App order within each query. Allocate seats before annotating overlaps."""
+    pools: dict[str, dict[int, dict]] = {"ordinary": {}, "smart": {}}
+    for channel, runs, limit in (("ordinary", ordinary_runs, ordinary_top), ("smart", smart_runs, smart_top)):
+        percent = ordinary_percent if channel == "ordinary" else None
+        if limit == 0 and not percent:
             continue
-        records = list(run.get("records") or [])
-        ordinary_total_seen = max(ordinary_total_seen, int(run.get("total") or len(records)))
-        for idx, rec in enumerate(records, start=1):
-            aid = int(rec.get("id") or 0)
-            if aid <= 0:
+        for run in runs:
+            if not run.get("ok") or run.get("refining") or (channel == "smart" and run.get("smart") is False):
                 continue
-            score = _record_primary_score(rec)
-            hit = {"mode": "ordinary", "query": run["query"], "rank": idx, "score": score}
-            existing = ordinary_pool.get(aid)
-            if existing is None:
-                ordinary_pool[aid] = {
-                    "record": rec,
-                    "ordinary_score": score,
-                    "lexical_score": _to_float(rec.get("lexical_score")),
-                    "hits": [hit],
-                }
-            else:
-                existing["hits"].append(hit)
-                if score > existing["ordinary_score"]:
-                    existing["record"] = rec
-                    existing["ordinary_score"] = score
-                    existing["lexical_score"] = _to_float(rec.get("lexical_score"))
+            rows = run["records"]
+            if percent:
+                rows = rows[:math.ceil(run["total"] * percent / 100)]
+            for rank, rec in enumerate(rows, 1):
+                aid = int(rec.get("id") or 0)
+                if aid <= 0:
+                    continue
+                score = _record_primary_score(rec)
+                rank = rec.get("_app_rank", rank)
+                hit = {"mode": channel, "query": run["query"], "rank": rank, "score": score}
+                entry = pools[channel].setdefault(aid, {"hits": [], "best": hit, "record": rec})
+                entry["hits"].append(hit)
+                if (rank, -score) < (entry["best"]["rank"], -entry["best"]["score"]):
+                    entry.update(best=hit, record=rec)
 
-    ordinary_ranked = sorted(
-        ordinary_pool.values(),
-        key=lambda item: (-float(item["ordinary_score"]), int(item["record"].get("id") or 0)),
-    )
-    if ordinary_percent is not None and ordinary_percent > 0:
-        base_n = ordinary_total_seen or len(ordinary_ranked)
-        ord_limit = max(1, min(len(ordinary_ranked), math.ceil(base_n * (float(ordinary_percent) / 100.0))))
-        if ordinary_top > 0:
-            ord_limit = min(ord_limit, int(ordinary_top))
-    else:
-        ord_limit = max(0, int(ordinary_top))
-    selected_ordinary = ordinary_ranked[:ord_limit]
+    def ranked(channel):
+        # Multiple queries get a turn at each rank. Never sort a single App page by raw score.
+        pool = pools[channel]
+        return sorted(pool, key=lambda aid: (pool[aid]["best"]["rank"], -pool[aid]["best"]["score"]))
 
-    smart_pool: dict[int, dict[str, Any]] = {}
-    for run in smart_runs:
-        if not run.get("ok"):
-            continue
-        records = list(run.get("records") or [])
-        for idx, rec in enumerate(records, start=1):
-            aid = int(rec.get("id") or 0)
-            if aid <= 0:
-                continue
-            score = _record_primary_score(rec)
-            hit = {"mode": "smart", "query": run["query"], "rank": idx, "score": score}
-            existing = smart_pool.get(aid)
-            if existing is None:
-                smart_pool[aid] = {
-                    "record": rec,
-                    "smart_score": score,
-                    "smart_lexical": _to_float(rec.get("smart_search_score")),
-                    "semantic_score": _to_float(rec.get("semantic_score") or rec.get("clap_score")),
-                    "dsp_score": _to_float(rec.get("dsp_score")),
-                    "hits": [hit],
-                }
-            else:
-                existing["hits"].append(hit)
-                if score > existing["smart_score"]:
-                    existing["record"] = rec
-                    existing["smart_score"] = score
-                    existing["smart_lexical"] = _to_float(rec.get("smart_search_score"))
-                    existing["semantic_score"] = _to_float(rec.get("semantic_score") or rec.get("clap_score"))
-                    existing["dsp_score"] = _to_float(rec.get("dsp_score"))
+    ordinary, smart = ranked("ordinary"), ranked("smart")
+    n = len(ordinary) if ordinary_percent else (ordinary_top if ordinary_runs else 0)
+    m = smart_top if smart_runs else 0
+    chosen_ord = ordinary[:n]
+    selected = dict.fromkeys(chosen_ord + smart[:m])
+    if backfill:
+        for pool in (smart[m:], ordinary[n:]):
+            for aid in pool:
+                if len(selected) >= n + m:
+                    break
+                selected[aid] = None
 
-    smart_ranked = sorted(
-        smart_pool.values(),
-        key=lambda item: (
-            -float(item["smart_score"]),
-            -len(item["hits"]),
-            int(item["record"].get("id") or 0),
-        ),
-    )
-
-    target_total = len(selected_ordinary) + max(0, int(smart_top))
-    by_id: dict[int, dict[str, Any]] = {}
-    ordered_ids: list[int] = []
-
-    for entry in selected_ordinary:
-        rec = entry["record"]
-        aid = int(rec["id"])
+    candidates = []
+    for aid in selected:
+        o = pools["ordinary"].get(aid)
+        s = pools["smart"].get(aid)
+        # Separate App ranks and component scores from the presentation order.
+        primary = s or o
+        rec = primary["record"]
         item = _summarize_record(rec)
-        item["channels_hit"] = ["ordinary"]
+        item["channels_hit"] = [key for key in pools if aid in pools[key]]
+        item["matched_queries"] = [hit for entry in (o, s) if entry for hit in entry["hits"]]
+        item["app_ranks"] = {k: p[aid]["best"]["rank"] for k, p in pools.items() if aid in p}
         item["scores"] = {
-            "final": entry["ordinary_score"],
-            "ordinary": entry["ordinary_score"],
-            "smart": None,
-            "smart_lexical": None,
-            "semantic": None,
-            "lexical": entry["lexical_score"],
+            "final": primary["best"]["score"],
+            "ordinary": o["best"]["score"] if o else None,
+            "smart": s["best"]["score"] if s else None,
+            "smart_lexical": _to_float(rec.get("smart_search_score")) if s else None,
+            "semantic": _semantic_score(rec),
+            "lexical": _to_float(rec.get("lexical_score")),
             "dsp": _to_float(rec.get("dsp_score")),
         }
-        item["matched_queries"] = list(entry["hits"])
-        by_id[aid] = item
-        ordered_ids.append(aid)
-
-    raw_smart_limit = max(0, int(smart_top))
-    smart_added = 0
-    overlap_count = 0
-
-    for idx, entry in enumerate(smart_ranked):
-        rec = entry["record"]
-        aid = int(rec["id"])
-        if not backfill and idx >= raw_smart_limit:
-            break
-        if backfill and len(ordered_ids) >= target_total and aid not in by_id:
-            break
-        if aid in by_id:
-            overlap_count += 1
-            existing = by_id[aid]
-            if "smart" not in existing["channels_hit"]:
-                existing["channels_hit"].append("smart")
-            existing["scores"]["smart"] = entry["smart_score"]
-            existing["scores"]["smart_lexical"] = entry["smart_lexical"]
-            existing["scores"]["semantic"] = entry["semantic_score"]
-            if entry["dsp_score"] is not None:
-                existing["scores"]["dsp"] = entry["dsp_score"]
-            existing["scores"]["final"] = max(
-                float(existing["scores"]["ordinary"] or 0.0),
-                float(entry["smart_score"]),
-            )
-            existing["matched_queries"].extend(entry["hits"])
-            continue
-
-        item = _summarize_record(rec)
-        item["channels_hit"] = ["smart"]
-        item["scores"] = {
-            "final": entry["smart_score"],
-            "ordinary": None,
-            "smart": entry["smart_score"],
-            "smart_lexical": entry["smart_lexical"],
-            "semantic": entry["semantic_score"],
-            "lexical": _to_float(rec.get("lexical_score")),
-            "dsp": entry["dsp_score"],
-        }
-        item["matched_queries"] = list(entry["hits"])
-        by_id[aid] = item
-        ordered_ids.append(aid)
-        smart_added += 1
-
-    # Present highest final score first, breaking ties by dual-channel hit and query count.
-    candidates = [by_id[aid] for aid in ordered_ids]
-    candidates.sort(
-        key=lambda c: (
-            -float(c["scores"]["final"] or 0.0),
-            0 if len(c["channels_hit"]) > 1 else 1,
-            -len(c["matched_queries"]),
-            int(c["id"]),
-        )
-    )
-    for rank, candidate in enumerate(candidates, start=1):
+        candidates.append(item)
+    # Interleave the two channels by App rank. Matched_queries retains the original order evidence.
+    candidates.sort(key=lambda c: (min(c["app_ranks"].values()), -len(c["channels_hit"]),
+                                   "smart" not in c["channels_hit"]))
+    for rank, candidate in enumerate(candidates, 1):
         candidate["rank"] = rank
+    smart_added = sum(aid in pools["smart"] and aid not in chosen_ord for aid in selected)
+    return {"candidates": candidates, "summary": {
+        "total_candidates": len(candidates), "target_total": n + m,
+        "ordinary_selected": len(selected) - smart_added, "smart_unique_added": smart_added,
+        "dual_channel_overlaps": sum(len(c["channels_hit"]) == 2 for c in candidates),
+        "backfill": backfill, "ordinary_pool_size": len(ordinary), "smart_pool_size": len(smart),
+    }}
 
-    return {
-        "candidates": candidates,
-        "summary": {
-            "total_candidates": len(candidates),
-            "target_total": target_total,
-            "ordinary_selected": len(selected_ordinary),
-            "smart_unique_added": smart_added,
-            "dual_channel_overlaps": overlap_count,
-            "backfill": bool(backfill),
-            "ordinary_pool_size": len(ordinary_pool),
-            "smart_pool_size": len(smart_pool),
-        },
-    }
+
+def _semantic_score(record):
+    score = record.get("semantic_score")
+    return _to_float(score if score is not None else record.get("clap_score"))
 
 
 def _dedupe_queries(values: list[str]) -> list[str]:
@@ -655,8 +594,24 @@ def execute_slot_search(
     workers: int = DEFAULT_WORKERS,
     refinement_timeout: float = DEFAULT_REFINEMENT_TIMEOUT,
 ) -> dict[str, Any]:
-    ord_q = _dedupe_queries(ordinary_queries)
-    smt_q = _dedupe_queries(smart_queries)
+    if (type(ordinary_top) is not int or type(smart_top) is not int
+            or not 0 <= ordinary_top <= 250 or not 0 <= smart_top <= 250
+            or (ordinary_percent is not None and (type(ordinary_percent) not in (int, float)
+                                                   or not 0 < ordinary_percent <= 100))
+            or not math.isfinite(refinement_timeout) or refinement_timeout <= 0 or workers < 1):
+        raise FnWaveBridgeError("invalid_options", "Check top counts (0–250), percent (0–100], workers and timeout.")
+    if filters_json is not None:
+        try:
+            filters = json.loads(filters_json)
+        except (ValueError, TypeError):
+            filters = None
+        if not isinstance(filters, dict) or not all(isinstance(v, dict) for v in filters.values()):
+            raise FnWaveBridgeError("invalid_filters", "Use a JSON object of filter rules.")
+    if database_ids is not None and (not isinstance(database_ids, list) or not database_ids
+                                     or not all(type(i) is int and i > 0 for i in database_ids)):
+        raise FnWaveBridgeError("invalid_scope", "Use one or more positive database IDs.")
+    ord_q = _dedupe_queries(ordinary_queries) if ordinary_top or ordinary_percent else []
+    smt_q = _dedupe_queries(smart_queries) if smart_top else []
     if not ord_q and not smt_q:
         raise FnWaveBridgeError("empty_query", "Provide at least one --query or --smart-query.")
 
@@ -686,8 +641,11 @@ def execute_slot_search(
                 folder_prefix=folder_prefix,
                 filters_json=filters_json,
                 refinement_timeout=refinement_timeout,
+                ordinary_percent=None if is_smart else ordinary_percent,
             )
-        except FnWaveBridgeError as exc:
+        except (FnWaveBridgeError, ValueError, TypeError, KeyError, AttributeError, OverflowError) as exc:
+            if not isinstance(exc, FnWaveBridgeError):
+                exc = FnWaveBridgeError("invalid_data", "Check filter values and the FnWave response.")
             return {
                 "query": q,
                 "mode": "smart" if is_smart else "ordinary",
@@ -724,8 +682,12 @@ def execute_slot_search(
     )
     elapsed_ms = round((time.monotonic() - started) * 1000.0, 1)
 
+    completed = any(row["ok"] for row in ordered_results if row)
+    partial = bool(errors or any(row.get("warning") for row in ordered_results if row))
     return {
-        "ok": True,
+        "ok": completed,
+        "status": ("failed" if not completed else "partial" if partial else
+                   "success" if fused["candidates"] else "no_matches"),
         "elapsed_ms": elapsed_ms,
         "workers": max_workers,
         "queries": {
@@ -739,7 +701,11 @@ def execute_slot_search(
                 "ok": run["ok"],
                 "total": run.get("total", 0),
                 "returned": len(run.get("records") or []),
-                "refining": run.get("refining", False),
+                "smart": run.get("smart"),
+                "refining": run.get("refining"),
+                "index_coverage": run.get("index_coverage"),
+                "semantic_hits": run.get("semantic_hits"),
+                "search_revision": run.get("search_revision"),
                 "polls": run.get("polls", 1),
                 "elapsed_ms": run.get("elapsed_ms"),
                 **({"warning": run["warning"]} if run.get("warning") else {}),
@@ -762,6 +728,16 @@ def _format_markdown(payload: dict[str, Any]) -> str:
             lines.append("")
         return "\n".join(lines).rstrip()
 
+    lines.append("Status: " + payload["status"])
+    for run in payload["runs"]:
+        error = run.get("error") or {}
+        for notice in (error.get("code"), run.get("warning")):
+            if notice:
+                lines.append(f"- {run['mode']} / {_clean_text(run['query'])} — {_clean_text(notice)}")
+        if (run.get("index_coverage") or {}).get("incomplete"):
+            lines.append("- Incomplete index coverage")
+        if run.get("smart") and run["returned"] and not run.get("semantic_hits"):
+            lines.append("- No semantic scores returned")
     summary = payload.get("summary") or {}
     lines.append(
         f"FnWave Shortlist: {summary.get('total_candidates', 0)} candidates "
@@ -779,8 +755,8 @@ def _format_markdown(payload: dict[str, Any]) -> str:
         ucs_text = ucs.get("catid") or "/".join(p for p in (ucs.get("category"), ucs.get("subcategory")) if p)
         desc = item.get("smart_desc") or item.get("description") or item.get("summary") or item.get("tags") or ""
         desc = desc.replace("|", "/")[:90]
-        name = str(item.get("name") or "").replace("|", "/")
-        path = str(item.get("path") or "").replace("|", "/")
+        name = _clean_text(item.get("name")).replace("|", "/")
+        path = _clean_text(item.get("path"), limit=500).replace("|", "/").replace("`", "'")
         lines.append(
             f"| {item.get('rank')} | {item.get('id')} | {name} | {'+'.join(item.get('channels_hit') or [])} | "
             f"{scores.get('final') if scores.get('final') is not None else '-'} | "
@@ -846,7 +822,7 @@ def _cmd_similar(args: argparse.Namespace) -> dict[str, Any]:
         item["rank"] = idx
         item["scores"] = {
             "final": _record_primary_score(rec),
-            "semantic": _to_float(rec.get("semantic_score") or rec.get("clap_score")),
+            "semantic": _semantic_score(rec),
             "dsp": _to_float(rec.get("dsp_score")),
         }
         candidates.append(item)
@@ -854,6 +830,7 @@ def _cmd_similar(args: argparse.Namespace) -> dict[str, Any]:
         "ok": True,
         "seed": _summarize_record(data["asset"]) if isinstance(data, dict) and isinstance(data.get("asset"), dict) else {"id": int(args.asset_id)},
         "total": len(candidates),
+        "index_coverage": data.get("index_coverage"),
         "candidates": candidates,
     }
 
@@ -883,7 +860,10 @@ def _cmd_search(args: argparse.Namespace) -> dict[str, Any]:
 def _cmd_batch(args: argparse.Namespace) -> dict[str, Any]:
     conn = resolve_connection(url=args.url, token=args.token, discovery_file=Path(args.bridge_file) if args.bridge_file else None)
     if args.spec_file:
-        raw_spec = Path(args.spec_file).read_text(encoding="utf-8-sig")
+        try:
+            raw_spec = Path(args.spec_file).read_text(encoding="utf-8-sig")
+        except (OSError, ValueError) as exc:
+            raise FnWaveBridgeError("invalid_batch_spec", "Cannot read batch spec.") from exc
     elif args.spec_json:
         raw_spec = args.spec_json.lstrip("\ufeff")
     else:
@@ -894,6 +874,31 @@ def _cmd_batch(args: argparse.Namespace) -> dict[str, Any]:
         raise FnWaveBridgeError("invalid_batch_spec", f"Invalid batch JSON: {exc}") from exc
     if not isinstance(slots, list) or not slots:
         raise FnWaveBridgeError("invalid_batch_spec", "Batch spec must be a non-empty JSON array of slot objects.")
+
+    for i, obj in enumerate(slots, 1):
+        def invalid(key):
+            raise FnWaveBridgeError("invalid_batch_spec", f"Slot {i}: invalid {key}.")
+        if not isinstance(obj, dict):
+            invalid("object")
+        for key in ("name", "slot", "query", "folder_prefix"):
+            if key in obj and (not isinstance(obj[key], str) or not obj[key].strip()):
+                invalid(key)
+        for key in ("ordinary_queries", "smart_queries"):
+            if key in obj and (not isinstance(obj[key], list)
+                               or not all(isinstance(q, str) and q.strip() for q in obj[key])):
+                invalid(key)
+        for key in ("include_primary_smart", "backfill"):
+            if key in obj and type(obj[key]) is not bool:
+                invalid(key)
+        for key in ("ordinary_top", "smart_top"):
+            if key in obj and type(obj[key]) is not int:
+                invalid(key)
+        if "filters" in obj and not isinstance(obj["filters"], dict):
+            invalid("filters")
+        if "database_ids" in obj and (not isinstance(obj["database_ids"], list) or not obj["database_ids"]):
+            invalid("database_ids")
+        if not any(obj.get(k) for k in ("query", "ordinary_queries", "smart_queries")):
+            invalid("query")
 
     started = time.monotonic()
     slot_results: list[dict[str, Any]] = []
@@ -923,7 +928,11 @@ def _cmd_batch(args: argparse.Namespace) -> dict[str, Any]:
         slot_results.append({"slot": slot_name, "result": res})
 
     return {
-        "ok": True,
+        "ok": any(item["result"]["ok"] for item in slot_results),
+        "status": ("failed" if not any(item["result"]["ok"] for item in slot_results)
+                   else "partial" if any(item["result"]["status"] in ("partial", "failed") for item in slot_results)
+                   else "no_matches" if all(item["result"]["status"] == "no_matches" for item in slot_results)
+                   else "success"),
         "elapsed_ms": round((time.monotonic() - started) * 1000.0, 1),
         "slots": slot_results,
     }
@@ -953,14 +962,15 @@ def build_parser() -> argparse.ArgumentParser:
     sim = sub.add_parser("similar", parents=[sub_common], help="Find acoustically similar sounds for an asset ID.")
     sim.add_argument("asset_id", type=int, help="Seed sound asset ID.")
     sim.add_argument("--top", type=int, default=10, help="Number of similar sounds to return (default: 10).")
-    sim.add_argument("--database-ids", type=int, nargs="*", default=None, help="Restrict search to database IDs.")
+    sim.add_argument("--database-ids", type=int, nargs="+", default=None, help="Restrict search to database IDs.")
 
     def _add_search_common(p: argparse.ArgumentParser) -> None:
+        p.add_argument("--compact", action="store_true", help="Omit paths, folders, notes, library names and summaries.")
         p.add_argument("--ordinary-top", type=int, default=DEFAULT_ORDINARY_TOP, help="Top N ordinary search results (default: 5).")
-        p.add_argument("--ordinary-percent", type=float, default=None, help="Optional top percentage for ordinary search (e.g. 5 for top 5%%).")
+        p.add_argument("--ordinary-percent", type=float, default=None, help="Replaces ordinary-top with a percentage of each App result snapshot.")
         p.add_argument("--smart-top", type=int, default=DEFAULT_SMART_TOP, help="Top N smart search results (default: 10).")
         p.add_argument("--no-backfill", action="store_true", help="Do not backfill duplicates when ordinary and smart overlap.")
-        p.add_argument("--database-ids", type=int, nargs="*", default=None, help="Restrict search to specific database IDs.")
+        p.add_argument("--database-ids", type=int, nargs="+", default=None, help="Restrict search to specific database IDs.")
         p.add_argument("--folder-prefix", default=None, help="Restrict search to a folder path prefix.")
         p.add_argument("--filters", default=None, help="FnWave filters JSON object string.")
         p.add_argument("--workers", type=int, default=DEFAULT_WORKERS, help="Max concurrent requests (default: 3, max: 6).")
@@ -1005,11 +1015,16 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(exc.to_dict(), ensure_ascii=False, indent=2))
         return 1
 
+    if getattr(args, "compact", False):
+        for slot in result.get("slots", [{"result": result}]):
+            for item in slot["result"]["candidates"]:
+                for field in ("path", "folder", "note", "library", "summary"):
+                    item.pop(field, None)
     if args.format == "markdown" and args.command in {"search", "batch"}:
         print(_format_markdown(result))
     else:
         print(json.dumps(result, ensure_ascii=False, indent=2))
-    return 0
+    return 0 if result["ok"] else 1
 
 
 if __name__ == "__main__":

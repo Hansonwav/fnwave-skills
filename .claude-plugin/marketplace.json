@@ -4,14 +4,14 @@
     "name": "Hansonwav"
   },
   "metadata": {
-    "description": "Official FnWave Agent Skills for parallel local SFX search and AI-assisted sound selection."
+    "description": "Find local sounds, imported plugins and DAW projects with FnWave."
   },
   "plugins": [
     {
       "name": "fnwave-skills",
       "source": "./",
-      "description": "Parallel Ordinary Search (Top 5) + multi-query Smart Search (Top 10) fused into 15 local SFX candidates from FnWave.",
-      "version": "0.1.0"
+      "description": "Find local sounds, imported plugins and DAW projects with FnWave.",
+      "version": "0.2.0"
     }
   ]
 }

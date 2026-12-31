@@ -1,43 +1,28 @@
-# FnWave Search Scoring & Filter Reference
+# Search options and results
 
-## How FnWave Scores Candidates
+Run from the installed skill directory. Use a single-quoted JSON argument in PowerShell 7 or a POSIX shell. For batch, UTF-8 JSON files avoid shell quoting differences.
 
-FnWave returns unified `0–100` scores on each sound asset:
-
-- **`scores.final`**: The primary ranking score returned by FnWave (`search_score`) — fuses lexical, Smart Search expansion coverage, CLAP semantic audio similarity, DSP acoustic match, and UCS alignment.
-- **`scores.ordinary`**: Score from Ordinary Search (`smart=false, semantic=false`), driven by filename/metadata FTS5 matching and query-plan translation.
-- **`scores.smart`**: Overall score from Smart Search (`smart=true, semantic=true`), which runs local `FnWave AI` query expansion + weighted recall + CLAP semantic audio vectors + UCS scoring.
-- **`scores.smart_lexical`**: Absolute `0–100` Smart Search term/concept coverage score before CLAP fusion.
-- **`scores.semantic`**: CLAP text-to-audio semantic similarity (`0–100`). Especially reliable for opaque filenames (e.g., `REC_0421.wav`).
-- **`scores.dsp`**: Acoustic profile score when the query mentions physical properties (e.g., bright, dark, short, punchy, noisy).
-
-## Channel Provenance (`channels_hit`)
-
-- `["ordinary", "smart"]` — **Dual-channel hit**: ranked in the top Ordinary results *and* top Smart results. Strong signal that both filename/metadata and audio semantics agree.
-- `["smart"]` — Found via LLM query expansion + CLAP audio semantics (great for conceptual descriptions and opaque filenames).
-- `["ordinary"]` — Exact lexical/filename match from Ordinary Search.
-
-## Supported `--filters` JSON Schema
-
-Pass `--filters` as a compact JSON object matching FnWave's sound table filter contract:
-
-```json
-{
-  "duration": {"min": 0.3, "max": 5.0},
-  "sampleRate": {"values": [48000, 96000]},
-  "channels": {"values": [2]},
-  "fileFormat": {"values": ["wav"]},
-  "ucsCategory": {"values": ["DOORS", "IMPACTS"]}
-}
+```sh
+python scripts/fnwave_search.py status
+python scripts/fnwave_search.py databases
+python scripts/fnwave_search.py search -q "sci-fi UI beep" --filters '{"duration":{"max":0.5},"sampleRate":{"values":[48000]},"channels":{"values":[2]}}'
+python scripts/fnwave_search.py search -q "sword draw" -s "sword unsheathe" --format markdown
+python scripts/fnwave_search.py batch --spec-file requests.json
 ```
 
-Common filter fields: `duration`, `sampleRate`, `channels`, `bitDepth`, `fileFormat`, `category`, `subcategory`, `tags`, `library`, `ucsCatid`, `ucsCategory`, `ucsSubcategory`, `score`.
+Example requests.json
 
-## Connection Overrides
+```json
+[
+  {"slot":"close","query":"metal door slam","filters":{"duration":{"min":0.3,"max":4}}},
+  {"slot":"rain","query":"rain on metal roof","smart_queries":["rain metal roof"]}
+]
+```
 
-By default `fnwave_search.py` auto-discovers the running local FnWave sidecar via `agent-bridge.json`.
-Override explicitly when targeting a custom dev instance:
-
-- `--url http://127.0.0.1:<port> --token <bearer-token>`
-- Or environment variables `FNWAVE_API_URL` and `FNWAVE_API_TOKEN`
-- Or custom discovery file path via `--bridge-file` / `FNWAVE_AGENT_BRIDGE_FILE`
+- Scope with `--database-ids 1 2` using actual IDs from `databases` or `--folder-prefix "D:/SFX"`. Without a scope, the App chooses the available libraries. Check for importing databases. Use `--filters` for duration in seconds, `sampleRate` in Hz, `channels`, `bitDepth`, `fileFormat` (e.g. `{"values":["wav"]}`), `ucsCatid`, `ucsCategory` or `score`. Recheck hard constraints before use.
+- `--ordinary-top` and `--smart-top` set channel quotas. `--ordinary-percent 5` replaces the ordinary count with 5% of each App result snapshot, rounded up, bounded by that snapshot. It does not measure the entire corpus. `--no-backfill` returns the raw union. When both channels are requested, either may fill gaps to the target. A single enabled channel uses only its own quota.
+- Use JSON for exact paths and original filenames. Markdown is a display view. `--compact` omits path, folder, note, library and summary fields. Text metadata returned to an agent may enter its model context. Keep sensitive metadata local where possible.
+- `app_ranks` and `matched_queries` keep App order and score evidence for each fetched page. `channels_hit` indicates presence in the fetched pools, including lower-ranked overlaps. Inspect the ranks. Ordinary and Smart can share lexical evidence. Dual presence does not prove CLAP agreement.
+- `rank` is shortlist position. `scores.final` is the representative App score (Smart when available). `ordinary` and `smart` are per-channel scores, `smart_lexical` is expansion coverage, `semantic` is CLAP similarity, `dsp` is acoustic feature alignment and `lexical` is text evidence. A missing score means unavailable. App order can include user preferences. Raw scores from different queries are not calibrated probabilities.
+- `status` can be `success`, `no_matches`, `partial` or `failed`. Inspect each batch slot. Check `runs[].smart`, `semantic_hits`, `warning`, `index_coverage` and `errors`. Incomplete coverage can limit recall. A Smart request returning only a fallback or unfinished ranking is excluded. Total failure exits nonzero. Lower `--workers` if busy. `--timeout` bounds each search's refinement and retry budget.
+- If discovery fails, check that a compatible FnWave is running. Development builds with Agent Bridge support enable it by default. Release builds need explicit opt-in and Pro access. Use `--bridge-file` for a trusted alternative discovery file. Explicit local sound sessions can use paired `FNWAVE_API_URL` and `FNWAVE_API_TOKEN`. Do not paste tokens in chat or print discovery files.

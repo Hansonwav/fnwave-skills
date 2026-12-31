@@ -1,7 +1,7 @@
 {
   "name": "fnwave-skills",
-  "version": "0.1.0",
-  "description": "Connect Codex, Claude Code, Gemini CLI, and Antigravity to your local FnWave sound library for parallel multi-query Smart Search and 5+10=15 candidate selection.",
+  "version": "0.2.0",
+  "description": "Find local sounds, imported plugins and DAW projects with FnWave.",
   "author": {
     "name": "Hansonwav"
   },

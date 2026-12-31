@@ -1,22 +1,19 @@
 # FnWave Skills
 
-Agent Skills for connecting **OpenAI Codex**, **Claude Code**, **Gemini CLI**, and **Antigravity** to your locally running **FnWave** sound-library engine.
+Search a local FnWave sound library, find imported plugins, and look up DAW projects with Codex, Claude Code, Gemini CLI or another agent supporting skills. Python 3.9+ is sufficient for the command-line tools.
 
-## What It Does
+| Task | Access |
+|---|---|
+| Ordinary Search, Smart Search, batch and Find Similar | Running FnWave with the sound Agent Bridge enabled |
+| Search plugins or projects | FnWave desktop control or an explicitly authorized local App API session |
+| Insert a selected plugin | FnWave desktop workflow for REAPER or Ableton Live, or a confirmed REAPER App API request |
+| Open a catalogued project | FnWave desktop workflow or confirmed App API request for an RPP or ALS file |
 
-- **Parallel Multi-Query Smart Search**: One sound intent can fan out into your primary query plus multiple complementary Smart Search queries simultaneously (`FnWave AI` local query expansion + `CLAP` semantic audio matching + `UCS` scoring).
-- **Deterministic `5 + 10 = 15` Candidate Fusion**:
-  - Extracts the **Top 5** highest-scoring **Ordinary Search** results (`--ordinary-top 5`, with optional `--ordinary-percent`),
-  - Pools all parallel **Smart Search** runs (automatically waiting for `refining == false`) and extracts the **Top 10** highest-scoring results (`--smart-top 10`),
-  - Deduplicates cross-channel hits (marking dual hits as `ordinary+smart`) and backfills to a clean **15-candidate shortlist** so Codex / Claude / Gemini can reason over the metadata and choose the best sound for the scene.
-- **Multi-Slot Batch Mode**: Search multiple distinct sound layers for a scene in one command, returning an independent 15-candidate shortlist per slot.
-- **Zero Python Dependencies**: Uses Python 3.9+ standard library only, connecting read-only to your local FnWave loopback Agent Bridge (`127.0.0.1`).
+The sound bridge grants only `sound-search:read`. It cannot operate a DAW or browse the plugin and project catalogs. Compatible development builds normally enable sound discovery. Release support requires an enabled Agent Bridge and Pro entitlement. Installing this package does not enable new App permissions.
 
-## Privacy & Security
+Start with one concise library phrase such as `metal door slam`. The default searches both channels and targets 15 distinct candidates (5 ordinary and 10 smart before backfill). Check coverage and warnings. Use a second query when a specific concept is missing. The agent decides how to evaluate and present the results.
 
-- All audio indexing, query expansion, and semantic audio matching happen **locally on your machine** inside FnWave.
-- FnWave issues a dedicated **read-only search token** (`sound-search:read`) that cannot delete databases, modify files, change settings, or trigger DAW writes.
-- Audio files are **never uploaded**; only the text metadata of the 15 shortlisted candidates (filename, path, duration, UCS category, tags, description, scores) is returned to the AI agent you invoke.
+The sound script sends queries to loopback and returns text metadata. It does not send audio to the agent. Paths and annotations can be sensitive. Use `--compact` to reduce the returned fields. The desktop workflow can also expose visible project and plugin information to the agent. Never paste a token or discovery file into a conversation.
 
 ## Install
 
@@ -53,18 +50,18 @@ npx skills add Hansonwav/fnwave-skills --global
 
 Or copy `skills/fnwave-sound-search/` into `~/.gemini/skills/fnwave-sound-search/` (or `.agents/skills/fnwave-sound-search/`).
 
-## Quick CLI Verification
+## Try it
 
-With your local FnWave app running:
+With FnWave running, try these commands from the repository root.
 
-```bash
+```sh
 python skills/fnwave-sound-search/scripts/fnwave_search.py status
-python skills/fnwave-sound-search/scripts/fnwave_search.py search \
-  -q "重型金属门关闭" \
-  -s "heavy sci-fi metal door slam close" \
-  -s "hydraulic pneumatic air hiss release" \
-  --format markdown
+python skills/fnwave-sound-search/scripts/fnwave_search.py search -q "metal door slam" --compact
 ```
+
+For an installed skill, run from its own folder and use `scripts/fnwave_search.py`. You can also ask the agent to find a named plugin or project in FnWave without opening it. A desktop agent can use the actual App panels. A terminal with only the sound bridge cannot perform plugin or project operations.
+
+Read the [Smart Search guide](skills/fnwave-sound-search/references/smart-search-guide.md), [filters and results](skills/fnwave-sound-search/references/scoring-and-filters.md) and [plugin and project workflows](skills/fnwave-sound-search/references/catalogs.md).
 
 ## License
 
