@@ -1,0 +1,6 @@
+interface:
+  display_name: "FnWave Skills"
+  short_description: "Parallel FnWave Ordinary + Smart Search (5+10=15 shortlist) for selecting the best local SFX."
+  default_prompt: "Use $fnwave-sound-search to run concurrent Ordinary Search and multiple Smart Searches in FnWave, fuse the top 5 ordinary and top 10 smart results into 15 candidates, and recommend the best sound for my scene."
+policy:
+  allow_implicit_invocation: true

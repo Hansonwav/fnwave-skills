@@ -1,0 +1,17 @@
+{
+  "name": "fnwave-skills",
+  "owner": {
+    "name": "Hansonwav"
+  },
+  "metadata": {
+    "description": "Official FnWave Agent Skills for parallel local SFX search and AI-assisted sound selection."
+  },
+  "plugins": [
+    {
+      "name": "fnwave-skills",
+      "source": "./",
+      "description": "Parallel Ordinary Search (Top 5) + multi-query Smart Search (Top 10) fused into 15 local SFX candidates from FnWave.",
+      "version": "0.1.0"
+    }
+  ]
+}
