@@ -1,6 +1,6 @@
 interface:
   display_name: "FnWave"
-  short_description: "Search local sounds, plugins and DAW projects in FnWave"
-  default_prompt: "Use $fnwave-sound-search to find candidates in my FnWave library and show the relevant matches."
+  short_description: "Find similar sounds, plugins and DAW projects in FnWave"
+  default_prompt: "Use $fnwave-sound-search to search FnWave with my reference sound or DAW selection and show the closest matches."
 policy:
   allow_implicit_invocation: true

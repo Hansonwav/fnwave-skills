@@ -9,7 +9,22 @@ Search a local FnWave sound library, find imported plugins, and look up DAW proj
 | Insert a selected plugin | FnWave desktop workflow for REAPER or Ableton Live, or a confirmed REAPER App API request |
 | Open a catalogued project | FnWave desktop workflow or confirmed App API request for an RPP or ALS file |
 
-The sound bridge grants only `sound-search:read`. It cannot operate a DAW or browse the plugin and project catalogs. Compatible development builds normally enable sound discovery. Release support requires an enabled Agent Bridge and Pro entitlement. Installing this package does not enable new App permissions.
+The sound bridge grants only `sound-search:read`. It can read the selected audio for a similarity search. It cannot edit the project, start a recording or browse the plugin and project catalogs. Compatible development builds normally enable sound discovery. Release support requires an enabled Agent Bridge and Pro entitlement. Installing this package does not enable new App permissions.
+
+## Find Similar
+
+From `skills/fnwave-sound-search`, provide one library ID, local reference file or DAW selection.
+
+```sh
+python scripts/fnwave_search.py similar 123 --mode dsp --top 10
+python scripts/fnwave_search.py similar --file "door slam.wav" --database-ids 1 2
+python scripts/fnwave_search.py similar --daw reaper --top 5
+python scripts/fnwave_search.py similar --daw ableton --mode dsp
+```
+
+Version 0.3.0 needs an App supporting `POST /sound-library/similar/query` for these new options. The original `similar 123` hybrid lookup still works with older sound bridges. See [inputs and scores](skills/fnwave-sound-search/references/scoring-and-filters.md#find-similar).
+
+## Text search
 
 Start with one concise library phrase such as `metal door slam`. The default searches both channels and targets 15 distinct candidates (5 ordinary and 10 smart before backfill). Check coverage and warnings. Use a second query when a specific concept is missing. The agent decides how to evaluate and present the results.
 

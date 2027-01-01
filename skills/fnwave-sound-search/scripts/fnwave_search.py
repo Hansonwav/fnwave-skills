@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import ExitStack
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import http.client
 import json
@@ -16,7 +17,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from typing import Any
+from typing import Any, BinaryIO
 
 DEFAULT_ORDINARY_TOP = 5
 DEFAULT_SMART_TOP = 10
@@ -25,6 +26,11 @@ MAX_WORKERS = 6
 DEFAULT_REFINEMENT_TIMEOUT = 90.0
 DEFAULT_REQUEST_TIMEOUT = 25.0
 HEALTH_PROBE_TIMEOUT = 1.5
+MAX_AUDIO_BYTES = 128 * 1024 * 1024
+QUERY_EXTENSIONS = frozenset((
+    ".wav", ".wave", ".bwf", ".rf64", ".w64", ".aif", ".aiff", ".aifc", ".flac",
+    ".caf", ".au", ".snd", ".mp3", ".m4a", ".aac", ".ogg", ".oga", ".opus",
+))
 _CONTROL_CHARS_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]+")
 
 
@@ -87,6 +93,7 @@ def _http_json(
     token: str = "",
     method: str = "GET",
     body: dict[str, Any] | None = None,
+    audio: BinaryIO | None = None,
     timeout: float = DEFAULT_REQUEST_TIMEOUT,
     revision: str = "",
 ) -> tuple[int, dict[str, str], Any]:
@@ -95,8 +102,12 @@ def _http_json(
         headers["X-Host-Selection"] = revision
     if token:
         headers["Authorization"] = f"Bearer {token}"
-    raw_body: bytes | None = None
-    if body is not None:
+    raw_body: bytes | BinaryIO | None = None
+    if audio is not None:
+        headers["Content-Type"] = "application/octet-stream"
+        headers["Content-Length"] = str(os.fstat(audio.fileno()).st_size)
+        raw_body = audio
+    elif body is not None:
         raw_body = json.dumps(body, ensure_ascii=False).encode("utf-8")
         headers["Content-Type"] = "application/json"
     req = urllib.request.Request(url, data=raw_body, headers=headers, method=method)
@@ -807,15 +818,57 @@ def _cmd_databases(args: argparse.Namespace) -> dict[str, Any]:
 
 
 def _cmd_similar(args: argparse.Namespace) -> dict[str, Any]:
+    if args.asset_id is not None and args.asset_id <= 0:
+        raise FnWaveBridgeError("invalid_asset", "Expected a positive asset ID.")
+    if any(i <= 0 for i in args.database_ids or ()):
+        raise FnWaveBridgeError("invalid_scope", "Expected positive database IDs.")
+    source = "file" if args.file is not None else "daw" if args.daw else "asset"
+    params = [("top", str(max(1, min(100, args.top))))]
+    params.extend(("databaseIds", str(i)) for i in dict.fromkeys(args.database_ids or []))
+    path = None
+    if source == "file":
+        path = Path(args.file).expanduser()
+        if path.suffix.lower() not in QUERY_EXTENSIONS:
+            raise FnWaveBridgeError("unsupported_audio", "Choose a local audio file such as WAV, AIFF or FLAC.")
+        try:
+            if not path.is_file():
+                raise FnWaveBridgeError("invalid_audio", "Choose an existing regular audio file.")
+            if not 0 < path.stat().st_size <= MAX_AUDIO_BYTES:
+                raise FnWaveBridgeError("invalid_audio_size", "Audio must be nonempty and at most 128 MiB.")
+        except OSError as exc:
+            raise FnWaveBridgeError("invalid_audio", "Cannot access the audio file.") from exc
     conn = resolve_connection(url=args.url, token=args.token, discovery_file=Path(args.bridge_file) if args.bridge_file else None)
-    params: list[tuple[str, str]] = [("top", str(max(1, min(100, int(args.top)))))]
-    for db_id in args.database_ids or []:
-        params.append(("databaseIds", str(int(db_id))))
-    url = f"{conn['baseUrl']}/sound-library/assets/{int(args.asset_id)}/similar?{urllib.parse.urlencode(params)}"
-    status, _headers, data = _http_json(url, token=conn["token"], timeout=60.0)
+    legacy = source == "asset" and args.mode == "hybrid"
+    with ExitStack() as stack:
+        options: dict[str, Any] = {}
+        if legacy:
+            route = f"/sound-library/assets/{args.asset_id}/similar"
+        else:
+            route = "/sound-library/similar/query"
+            options["method"] = "POST"
+            params.extend([("source", source), ("mode", args.mode)])
+            if path is not None:
+                params.append(("extension", path.suffix.lower()))
+                try:
+                    options["audio"] = stack.enter_context(path.open("rb"))
+                except OSError as exc:
+                    raise FnWaveBridgeError("invalid_audio", "Cannot open this audio file.") from exc
+            elif source == "asset":
+                params.append(("assetId", str(args.asset_id)))
+            elif args.daw != "selected":
+                params.append(("host", args.daw))
+        url = conn["baseUrl"] + route + "?" + urllib.parse.urlencode(params)
+        status, _headers, data = _http_json(url, token=conn["token"], timeout=120.0, **options)
     if status >= 400:
+        if not legacy and (status == 405 or (status == 404 and data == {"detail": "Not Found"})
+                           or (status == 403 and "agent_route_forbidden" in str(data))):
+            raise FnWaveBridgeError("similar_unsupported", "Update FnWave to a build supporting extended Find Similar.", status=status)
         raise FnWaveBridgeError("similar_failed", f"HTTP {status}", status=status, details=data)
-    records = list(data.get("records") or []) if isinstance(data, dict) else []
+    if not isinstance(data, dict) or not isinstance(data.get("records"), list):
+        raise FnWaveBridgeError("invalid_response", "Missing Find Similar results.")
+    if not legacy and (data.get("mode") != args.mode or data.get("source") != source):
+        raise FnWaveBridgeError("invalid_response", "FnWave did not confirm the requested source and mode.")
+    records = data["records"]
     candidates = []
     for idx, rec in enumerate(records, start=1):
         item = _summarize_record(rec)
@@ -823,12 +876,25 @@ def _cmd_similar(args: argparse.Namespace) -> dict[str, Any]:
         item["scores"] = {
             "final": _record_primary_score(rec),
             "semantic": _semantic_score(rec),
+            "structure": _to_float(rec.get("structure_score")),
             "dsp": _to_float(rec.get("dsp_score")),
         }
+        if args.mode == "dsp" and (item["scores"]["dsp"] is None or rec.get("match_mode") != "dsp_match"):
+            raise FnWaveBridgeError("invalid_response", "Expected DSP-only matches.")
         candidates.append(item)
+    if source == "asset":
+        seed = _summarize_record(data.get("asset") or data.get("query") or {"id": args.asset_id})
+    else:
+        seed = dict(data.get("query") or {})
+        if path is not None:
+            seed["name"] = path.name
     return {
         "ok": True,
-        "seed": _summarize_record(data["asset"]) if isinstance(data, dict) and isinstance(data.get("asset"), dict) else {"id": int(args.asset_id)},
+        "seed": seed,
+        "mode": args.mode,
+        "source": source,
+        "host": data.get("host"),
+        "notice": data.get("notice"),
         "total": len(candidates),
         "index_coverage": data.get("index_coverage"),
         "candidates": candidates,
@@ -959,8 +1025,14 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_parser("status", parents=[sub_common], help="Check connection to the running local FnWave sidecar.")
     sub.add_parser("databases", parents=[sub_common], help="List available FnWave sound databases.")
 
-    sim = sub.add_parser("similar", parents=[sub_common], help="Find acoustically similar sounds for an asset ID.")
-    sim.add_argument("asset_id", type=int, help="Seed sound asset ID.")
+    sim = sub.add_parser("similar", parents=[sub_common], help="Find similar sounds from a library asset, local file or DAW selection.")
+    seed = sim.add_mutually_exclusive_group(required=True)
+    seed.add_argument("asset_id", type=int, nargs="?", help="Seed sound asset ID.")
+    seed.add_argument("--file", metavar="AUDIO", help="Local audio file up to 128 MiB. No library import.")
+    seed.add_argument("--daw", nargs="?", const="selected", choices=("selected", "reaper", "ableton"),
+                      help="Read the current selection, optionally requiring the named host.")
+    sim.add_argument("--mode", choices=("hybrid", "dsp"), default="hybrid",
+                     help="Use hybrid matching (default) or DSP alone without AI ranking.")
     sim.add_argument("--top", type=int, default=10, help="Number of similar sounds to return (default: 10).")
     sim.add_argument("--database-ids", type=int, nargs="+", default=None, help="Restrict search to database IDs.")
 

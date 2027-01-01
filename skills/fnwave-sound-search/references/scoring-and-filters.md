@@ -10,6 +10,17 @@ python scripts/fnwave_search.py search -q "sword draw" -s "sword unsheathe" --fo
 python scripts/fnwave_search.py batch --spec-file requests.json
 ```
 
+## Find Similar
+
+Use `similar 123`, `similar --file "reference.flac"` or `similar --daw`. All support `--top 1` through `--top 100` (default 10), `--database-ids 1 2` and `--mode hybrid` or `--mode dsp`. Use IDs returned by `databases`.
+
+- The local file passes as bytes to the authenticated FnWave loopback connection. The maximum size is 128 MiB. Prefer WAV, AIFF or FLAC. FnWave removes its temporary copy after analysis. No library import is needed.
+- With `--daw reaper`, select one supported audio item. FnWave analyzes the dry range starting at its source offset. With `--daw ableton`, the entire original clip source file is used before Warp, transposition or effects. Bare `--daw` follows the host selected in FnWave. A mismatched, disconnected or changed host requires checking the selection before retrying.
+- The JSON result identifies `source`, `mode`, `seed`, optional `host` and `notice`, plus ranked `candidates`. Hybrid results expose `scores.final`, `scores.dsp`, `scores.semantic` (CLAP) and `scores.structure` (Dasheng) when available. DSP-only matching uses raw acoustic similarity for ranking and reports DSP coverage only. Scores across the two modes use different scales.
+- For `similar_unsupported`, use a compatible App build. Do not silently substitute a text query, hybrid ranking or another host. For `DAW_UNAVAILABLE`, check the selected connection in FnWave. For `NO_AUDIO_SELECTION`, select an audio item.
+
+## Text search and batch
+
 Example requests.json
 
 ```json

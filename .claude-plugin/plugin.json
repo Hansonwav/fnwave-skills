@@ -1,6 +1,6 @@
 {
   "name": "fnwave-skills",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Find local sounds, imported plugins and DAW projects with FnWave.",
   "author": {
     "name": "Hansonwav"
